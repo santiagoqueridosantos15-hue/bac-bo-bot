@@ -34,12 +34,15 @@ NEWS_FEED_URLS = [
 ]
 
 SYMBOL_TD = "XAU/USD"
-INTERVAL_TD = "5min"
+INTERVAL_TD = "1h"
 OUTPUT_SIZE = 220
 
 CHECK_INTERVAL_SECONDS = int(os.getenv("CHECK_INTERVAL_SECONDS", "90"))
-MIN_CONFIDENCE = int(os.getenv("MIN_CONFIDENCE", "72"))
-MIN_STRATEGIES_ALIGNED = int(os.getenv("MIN_STRATEGIES_ALIGNED", "3"))
+MIN_CONFIDENCE = int(os.getenv("MIN_CONFIDENCE", "62"))
+MIN_STRATEGIES_ALIGNED = int(os.getenv("MIN_STRATEGIES_ALIGNED", "2"))
+MAX_RSI_BUY = float(os.getenv("MAX_RSI_BUY", "68.0"))
+MIN_RSI_SELL = float(os.getenv("MIN_RSI_SELL", "32.0"))
+SIGNAL_COOLDOWN_SECONDS = int(os.getenv("SIGNAL_COOLDOWN_SECONDS", "3600"))
 PORT = int(os.getenv("PORT", "10000"))
 
 STATE_FILE = "bot_state_pro.json"
@@ -103,6 +106,7 @@ def load_state():
         "signals_sent": 0,
         "last_signal_time": None,
         "last_signal_key": None,
+        "last_side_timestamps": {"COMPRA (BUY)": 0.0, "VENDA (SELL)": 0.0},
         "last_check": None,
         "last_error": None,
         "last_report": None,
@@ -113,6 +117,8 @@ def load_state():
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 default.update(data)
+                if not isinstance(default.get("last_side_timestamps"), dict):
+                    default["last_side_timestamps"] = {"COMPRA (BUY)": 0.0, "VENDA (SELL)": 0.0}
         except Exception:
             pass
     return default
@@ -273,6 +279,7 @@ def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
 
 def run_full_analysis(df: pd.DataFrame, news_info: dict) -> dict:
     close = df["close"]
+    open_p = df["open"]
     high = df["high"]
     low = df["low"]
 
@@ -307,6 +314,9 @@ def run_full_analysis(df: pd.DataFrame, news_info: dict) -> dict:
     recent_low = float(low.iloc[-21:-1].min())
 
     price = float(close.iloc[-1])
+    open_now = float(open_p.iloc[-1])
+    low_now = float(low.iloc[-1])
+    high_now = float(high.iloc[-1])
     e20_now, e20_prev = float(ema20.iloc[-1]), float(ema20.iloc[-2])
     e50_now, e50_prev = float(ema50.iloc[-1]), float(ema50.iloc[-2])
     e200_now = float(ema200.iloc[-1])
@@ -318,6 +328,7 @@ def run_full_analysis(df: pd.DataFrame, news_info: dict) -> dict:
     bb_lo_now = float(bb_lower.iloc[-1]) if pd.notna(bb_lower.iloc[-1]) else price - 2.0
     atr_val = float(atr.iloc[-1]) if pd.notna(atr.iloc[-1]) and atr.iloc[-1] > 0 else max(price * 0.0015, 0.8)
 
+    # Estratégia 1: Tendência de EMAs
     s1_buy = s1_sell = 0
     if e20_now > e50_now:
         s1_buy += 15
@@ -332,6 +343,7 @@ def run_full_analysis(df: pd.DataFrame, news_info: dict) -> dict:
     if (e20_prev >= e50_prev and e20_now < e50_now) or (price < e20_now and e20_now < e50_now < e200_now):
         s1_sell += 10
 
+    # Estratégia 2: RSI + MACD
     s2_buy = s2_sell = 0
     if rsi_now < 32 or (rsi_prev < 40 and rsi_now > rsi_prev and e20_now > e50_now):
         s2_buy += 15
@@ -353,6 +365,7 @@ def run_full_analysis(df: pd.DataFrame, news_info: dict) -> dict:
     elif macd_now < sig_now:
         s2_sell += 8
 
+    # Estratégia 3: Bandas de Bollinger
     s3_buy = s3_sell = 0
     if price <= bb_lo_now * 1.0005 and rsi_now < 45:
         s3_buy += 15
@@ -364,6 +377,7 @@ def run_full_analysis(df: pd.DataFrame, news_info: dict) -> dict:
     elif price < float(bb_mid.iloc[-1]) and e20_now < e50_now:
         s3_sell += 10
 
+    # Estratégia 4: Estrutura (Máximos/Mínimos recentes)
     s4_buy = s4_sell = 0
     if price > recent_high:
         s4_buy += 15
@@ -375,33 +389,61 @@ def run_full_analysis(df: pd.DataFrame, news_info: dict) -> dict:
     elif abs(recent_high - price) <= atr_val * 0.4 and rsi_now > 55:
         s4_sell += 12
 
-    strategies_buy = sum(1 for v in [s1_buy, s2_buy, s3_buy, s4_buy] if v >= 12)
-    strategies_sell = sum(1 for v in [s1_sell, s2_sell, s3_sell, s4_sell] if v >= 12)
+    # Estratégia 5 (Opção B): Pullback às EMAs 20/50 + Momentum
+    s5_buy = s5_sell = 0
+    near_ema20_buy = abs(price - e20_now) <= atr_val * 0.65 or abs(low_now - e20_now) <= atr_val * 0.45
+    near_ema50_buy = abs(price - e50_now) <= atr_val * 0.65 or abs(low_now - e50_now) <= atr_val * 0.45
+    if e20_now > e50_now and (near_ema20_buy or near_ema50_buy):
+        if price >= open_now and rsi_now < MAX_RSI_BUY:
+            s5_buy += 15
+        elif rsi_now < MAX_RSI_BUY and (hist_now >= hist_prev or macd_now > sig_now):
+            s5_buy += 12
 
-    buy_score = max(0, min(99, s1_buy + s2_buy + s3_buy + s4_buy + news_info["buy_adj"]))
-    sell_score = max(0, min(99, s1_sell + s2_sell + s3_sell + s4_sell + news_info["sell_adj"]))
+    near_ema20_sell = abs(price - e20_now) <= atr_val * 0.65 or abs(high_now - e20_now) <= atr_val * 0.45
+    near_ema50_sell = abs(price - e50_now) <= atr_val * 0.65 or abs(high_now - e50_now) <= atr_val * 0.45
+    if e20_now < e50_now and (near_ema20_sell or near_ema50_sell):
+        if price <= open_now and rsi_now > MIN_RSI_SELL:
+            s5_sell += 15
+        elif rsi_now > MIN_RSI_SELL and (hist_now <= hist_prev or macd_now < sig_now):
+            s5_sell += 12
+
+    strategies_buy = sum(1 for v in [s1_buy, s2_buy, s3_buy, s4_buy, s5_buy] if v >= 12)
+    strategies_sell = sum(1 for v in [s1_sell, s2_sell, s3_sell, s4_sell, s5_sell] if v >= 12)
+
+    buy_score = max(0, min(99, s1_buy + s2_buy + s3_buy + s4_buy + s5_buy + news_info["buy_adj"]))
+    sell_score = max(0, min(99, s1_sell + s2_sell + s3_sell + s4_sell + s5_sell + news_info["sell_adj"]))
 
     session_name = get_market_session(datetime.now(timezone.utc))
     news_blocked = bool(state.get("news_block_enabled", True) and news_info["high_impact_count"] > 0)
 
     signal = None
     if not news_blocked:
-        if buy_score >= MIN_CONFIDENCE and strategies_buy >= MIN_STRATEGIES_ALIGNED and buy_score > sell_score:
+        if (
+            buy_score >= MIN_CONFIDENCE
+            and strategies_buy >= MIN_STRATEGIES_ALIGNED
+            and buy_score > sell_score
+            and rsi_now < MAX_RSI_BUY
+        ):
             signal = {
                 "side": "COMPRA (BUY)",
                 "confidence": buy_score,
-                "aligned": f"{strategies_buy}/4 estratégias",
+                "aligned": f"{strategies_buy}/5 estratégias",
                 "price": round(price, 2),
                 "sl": round(price - atr_val * 1.5, 2),
                 "tp1": round(price + atr_val * 1.5, 2),
                 "tp2": round(price + atr_val * 2.8, 2),
                 "tp3": round(price + atr_val * 4.2, 2),
             }
-        elif sell_score >= MIN_CONFIDENCE and strategies_sell >= MIN_STRATEGIES_ALIGNED and sell_score > buy_score:
+        elif (
+            sell_score >= MIN_CONFIDENCE
+            and strategies_sell >= MIN_STRATEGIES_ALIGNED
+            and sell_score > buy_score
+            and rsi_now > MIN_RSI_SELL
+        ):
             signal = {
                 "side": "VENDA (SELL)",
                 "confidence": sell_score,
-                "aligned": f"{strategies_sell}/4 estratégias",
+                "aligned": f"{strategies_sell}/5 estratégias",
                 "price": round(price, 2),
                 "sl": round(price + atr_val * 1.5, 2),
                 "tp1": round(price - atr_val * 1.5, 2),
@@ -444,7 +486,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = (
         f"⚡ <b>XAU/USD PRO BOT ATIVO</b>\n\n"
         f"• Par / TF: <b>{SYMBOL_TD}</b> ({INTERVAL_TD})\n"
-        f"• Confiança mínima: <b>{MIN_CONFIDENCE}%</b> ({MIN_STRATEGIES_ALIGNED}/4 estratégias)\n"
+        f"• Confiança mínima: <b>{MIN_CONFIDENCE}%</b> ({MIN_STRATEGIES_ALIGNED}/5 estratégias)\n"
         f"• Filtro alto impacto: <b>{'LIGADO' if state['news_block_enabled'] else 'DESLIGADO'}</b>\n\n"
         f"/analise — Raio-X completo\n"
         f"/noticias — Radar de notícias\n"
@@ -476,8 +518,8 @@ async def cmd_analise(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• RSI(14): <b>{rep['rsi']}</b> | MACD Hist: <b>{rep['macd_hist']}</b>\n"
             f"• ATR(14): <b>{rep['atr']}</b> | BB: <code>{rep['bb_lower']} - {rep['bb_upper']}</code>\n"
             f"• Notícias: <b>{rep['news_bias']}</b> (Alto impacto: <b>{rep['high_impact_count']}</b>)\n\n"
-            f"📈 COMPRA: <b>{rep['buy_score']}%</b> ({rep['strategies_buy']}/4)\n"
-            f"📉 VENDA: <b>{rep['sell_score']}%</b> ({rep['strategies_sell']}/4)\n"
+            f"📈 COMPRA: <b>{rep['buy_score']}%</b> ({rep['strategies_buy']}/5)\n"
+            f"📉 VENDA: <b>{rep['sell_score']}%</b> ({rep['strategies_sell']}/5)\n"
             f"🕒 <code>{rep['timestamp']}</code>"
         )
         await update.message.reply_text(msg, parse_mode="HTML")
@@ -546,6 +588,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def monitor_loop(bot_instance, loop: asyncio.AbstractEventLoop):
     time.sleep(5)
     while True:
+        now_ts = time.time()
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         state["last_check"] = now_str
 
@@ -560,10 +603,13 @@ def monitor_loop(bot_instance, loop: asyncio.AbstractEventLoop):
 
                 sig = rep.get("signal")
                 if sig:
-                    sig_key = f"{sig['side']}_{sig['price']}_{rep['timestamp'][:15]}"
-                    if sig_key != state.get("last_signal_key"):
+                    side = sig["side"]
+                    side_ts_map = state.setdefault("last_side_timestamps", {})
+                    last_side_ts = float(side_ts_map.get(side, 0.0) or 0.0)
+                    sig_key = f"{side}_{rep['timestamp'][:13]}"
+                    if sig_key != state.get("last_signal_key") and (now_ts - last_side_ts) >= SIGNAL_COOLDOWN_SECONDS:
                         msg = (
-                            f"🚨 <b>SINAL {sig['side']} — {SYMBOL_TD}</b>\n\n"
+                            f"🚨 <b>SINAL {side} — {SYMBOL_TD}</b>\n\n"
                             f"• Entrada: <b>{sig['price']}</b>\n"
                             f"• SL: <b>{sig['sl']}</b>\n"
                             f"• TP1: <b>{sig['tp1']}</b> | TP2: <b>{sig['tp2']}</b> | TP3: <b>{sig['tp3']}</b>\n"
@@ -585,6 +631,7 @@ def monitor_loop(bot_instance, loop: asyncio.AbstractEventLoop):
                         state["signals_sent"] = int(state.get("signals_sent", 0)) + 1
                         state["last_signal_time"] = now_str
                         state["last_signal_key"] = sig_key
+                        side_ts_map[side] = now_ts
             except Exception as e:
                 state["last_error"] = str(e)[:150]
                 print(f"[ERRO ciclo] {e}", flush=True)
