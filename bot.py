@@ -13,7 +13,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 # ==============================================================================
 # 1. CONFIGURAÇÕES (PREENCHE AQUI)
 # ==============================================================================
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "8922303337:AAGKk1ctkNwrBk0NPD5hmiJ_k0UG3IAxFcQ")
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "9159942900:AAGHZ-PNWVRkW_FbrVYkXkn1USmnN1mgdLs")
 MARKET_API_KEY = os.getenv("MARKET_API_KEY", "1ca96b400f134caabe5b4afcf4313e1f")
 MARKET_API_BASE_URL = os.getenv("MARKET_API_BASE_URL", "https://api.exemplo.com/v1")
 NEWS_API_KEY = os.getenv("NEWS_API_KEY", "")  # Opcional (NewsAPI)
