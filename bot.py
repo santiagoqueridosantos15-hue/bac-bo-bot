@@ -18,7 +18,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 # ==============================================================================
 # 1. CONFIGURAÇÕES
 # ==============================================================================
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "9159942900:AAFK5JM4h7r-sFfDlErSj0iNijN8-cJFLyE").strip()
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "9159942900:AAFCKYTomXz3LBV3zgc98RrMssaTcAQA884").strip()
 MARKET_API_KEY = os.getenv("MARKET_API_KEY", "1ca96b400f134caabe5b4afcf4313e1f").strip()
 MARKET_API_BASE_URL = os.getenv("MARKET_API_BASE_URL", "https://api.twelvedata.com").strip()
 
